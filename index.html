@@ -48,6 +48,8 @@ input[type=text]:focus,textarea:focus{border-color:var(--accent)}
 .seg.c3{grid-template-columns:repeat(3,1fr)}
 .seg button{border:2px solid var(--border);background:var(--surface-alt);color:var(--text);border-radius:14px;padding:10px 4px;font-weight:800;font-size:.95rem}
 .seg button.sel{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.notice{background:#fff4e0;color:#8a5a00;border:2px solid var(--orange);border-radius:12px;padding:10px 14px;text-align:center;font-weight:800;font-size:.95rem;margin:10px 0}
+.waitTag{background:var(--surface);color:var(--dim);border:2px solid var(--border);border-radius:999px;padding:2px 10px;font-size:.75rem;font-weight:800}
 .err{background:#fdecec;color:#b3352b;border-radius:12px;padding:10px 14px;text-align:center;font-weight:700;font-size:.95rem;margin:10px 0}
 @media (prefers-color-scheme:dark){.err{background:#4a1f1f;color:#ffb3b3}}
 .muted{color:var(--dim);font-weight:700;text-align:center}
@@ -214,31 +216,55 @@ var view = "home";           // home | create | join | room | pass
 var session = null;          // {code, playerId, token, name}
 var roomState = null;
 var pollTimer = null, tickTimer = null;
-var ui = { name:"", joinCode:"", pack:"mixed", rounds:3, error:"" };
+var ui = { name:"", joinCode:"", pack:"mixed", rounds:3, error:"", notice:"" };
 var play = null;             // حالة الكتابة/التخمين المحلية بالغرفة
 var pass = null;             // حالة وضع الجوال الواحد
 var lastPhaseKey = "";
 var lastStaticSig = "";
-var autoSubmittedKey = "";
+var autoRetryAt = 0, autoAttempts = 0, pollSeq = 0, lastFetchAt = 0;
 var busy = false;
 
 try{
   var saved = JSON.parse(localStorage.getItem("taq-session")||"null");
   if(saved && saved.code && saved.playerId && saved.token){ session = saved; view = "room"; }
 }catch(e){}
-var hashRoom = (location.hash.match(/room=([A-Za-z0-9]{4})/)||[])[1];
-if(hashRoom && !session){ ui.joinCode = hashRoom.toUpperCase(); view = "join"; }
+function inviteCodeFromHash(){
+  var m = (location.hash.match(/room=([A-Za-z0-9]{4})/)||[])[1];
+  return m ? m.toUpperCase() : "";
+}
+function applyInviteHash(){
+  var code = inviteCodeFromHash();
+  if(!code) return false;
+  if(session && session.code === code){ view = "room"; return true; }
+  /* رابط دعوة جديد يتغلب على جلسة قديمة، مع تنبيه وزر رجوع واضح */
+  if(session) ui.notice = "فتحت رابط دعوة لغرفة " + code +
+    "، وهي غير غرفتك السابقة " + session.code + ". أكمل الدخول هنا للتبديل، أو ارجع لغرفتك السابقة.";
+  else ui.notice = "وصلتك دعوة لغرفة " + code + "، اكتب اسمك وادخل.";
+  ui.joinCode = code; ui.error = ""; view = "join";
+  return true;
+}
+applyInviteHash();
+window.addEventListener("hashchange", function(){
+  var before = view;
+  if(applyInviteHash() && view === "join"){
+    stopPolling(); roomState = null; play = null; render();
+  } else if(before !== view) render();
+});
 /* ===== الاتصال بـ Supabase RPC ===== */
 var CFG = window.TAQ_CONFIG || {};
-function rpc(fn, args){
+function rpc(fn, args, timeoutMs){
   if(!CFG.supabaseUrl || !CFG.supabaseAnonKey)
     return Promise.reject(new Error("إعدادات Supabase غير موجودة في config.js"));
+  var ctrl = ("AbortController" in window) ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function(){ ctrl.abort(); }, timeoutMs||8000) : null;
   return fetch(CFG.supabaseUrl.replace(/\/$/,"") + "/rest/v1/rpc/" + fn, {
     method:"POST",
     headers:{apikey:CFG.supabaseAnonKey, Authorization:"Bearer "+CFG.supabaseAnonKey,
              "Content-Type":"application/json"},
-    body:JSON.stringify(args||{})
+    body:JSON.stringify(args||{}),
+    signal: ctrl ? ctrl.signal : undefined
   }).then(function(r){
+    if(timer) clearTimeout(timer);
     return r.text().then(function(t){
       var data=null; try{ data = t ? JSON.parse(t) : null; }catch(e){}
       if(!r.ok){
@@ -247,6 +273,11 @@ function rpc(fn, args){
       }
       return data;
     });
+  }).catch(function(e){
+    if(timer) clearTimeout(timer);
+    if(e && e.name === "AbortError")
+      throw new Error("تأخر الاتصال، بنحاول مرة ثانية");
+    throw e;
   });
 }
 function joinKey(){
@@ -363,6 +394,9 @@ function formHtml(isCreate){
   (isCreate ?
     '<div class="card"><h3>حزمة الأسئلة</h3>' + packSegHtml(ui.pack) +
     '<h3 style="margin-top:18px">عدد الجولات</h3>' + roundsSegHtml(ui.rounds) + "</div>" : "") +
+  (ui.notice ? '<div class="notice" role="status">'+esc(ui.notice)+"</div>" : "") +
+  (session && !isCreate && ui.joinCode !== session.code
+    ? '<button type="button" class="btn ghost" id="backOldRoom">↩️ ارجع لغرفتي السابقة '+esc(session.code)+"</button>" : "") +
   (ui.error ? '<div class="err" role="alert">'+esc(ui.error)+"</div>" : "") +
   '<button type="button" class="btn" id="formGo" '+(busy?"disabled":"")+">" +
     (isCreate ? "افتح الغرفة" : "ادخل الغرفة") + "</button>" +
@@ -375,7 +409,11 @@ function bindForm(isCreate){
     ui.joinCode = codeEl.value.toUpperCase(); codeEl.value = ui.joinCode;
   });
   bindSegs(render);
-  $("#formBack").addEventListener("click", function(){ ui.error=""; view="home"; render(); });
+  $("#formBack").addEventListener("click", function(){ ui.error=""; ui.notice=""; view="home"; render(); });
+  var backOld = $("#backOldRoom");
+  if(backOld) backOld.addEventListener("click", function(){
+    ui.error = ""; ui.notice = ""; view = "room"; roomState = null; render(); startPolling();
+  });
   $("#formGo").addEventListener("click", function(){
     if(busy) return;
     if(!ui.name.trim()){ ui.error="اكتب اسمك أول"; SFX.error(); render(); return; }
@@ -391,7 +429,7 @@ function bindForm(isCreate){
                               p_join_key:joinKey(), p_token:token});
     call.then(function(res){
       busy = false;
-      session = {code:res.code, playerId:res.player_id, token:token, name:ui.name.trim()};
+      session = {code:res.code, playerId:res.player_id, token:token, name:ui.name.trim()}; ui.notice = "";
       saveSession(); roomState = null; lastPhaseKey = ""; play = null;
       view = "room"; SFX.join(); render(); startPolling();
     }).catch(function(e){
@@ -414,7 +452,12 @@ function stopPolling(){
 var pollFails = 0;
 function fetchState(){
   if(view!=="room" || !session) return;
-  rpc("taq_get_state", authArgs()).then(function(st){
+  var seq = ++pollSeq;
+  var sessKey = session.code + ":" + session.playerId;
+  lastFetchAt = Date.now();
+  rpc("taq_get_state", authArgs(), 6000).then(function(st){
+    /* تجاهل أي استجابة قديمة وصلت بعد طلب أحدث أو بعد تبديل الجلسة */
+    if(seq !== pollSeq || !session || sessKey !== session.code + ":" + session.playerId) return;
     pollFails = 0;
     var prev = roomState;
     st._fetchedAt = Date.now();
@@ -432,6 +475,7 @@ function fetchState(){
       updateRoomDynamic(st);
     }
   }).catch(function(e){
+    if(seq !== pollSeq || !session || sessKey !== session.code + ":" + session.playerId) return;
     pollFails++;
     if(pollFails>=4){
       stopPolling();
@@ -446,10 +490,12 @@ function onPhaseEnter(st, prev){
   ui.error = "";
   if(st.phase==="writing"){
     play = {draft: st.my_answer||"", starterIdx:0, board:{}, guessIdx:0,
-            removed:{}, submitted: !!st.my_answer};
+            removed:{}, submitted: !!st.my_answer, sending:false};
+    autoRetryAt = 0; autoAttempts = 0;
     if(prev && prev.phase==="lobby") SFX.start();
   } else if(st.phase==="guessing"){
-    if(!play) play = {draft:"", starterIdx:0, board:{}, guessIdx:0, removed:{}, submitted:false};
+    if(!play) play = {draft:"", starterIdx:0, board:{}, guessIdx:0, removed:{}, submitted:false, sending:false};
+    autoRetryAt = 0; autoAttempts = 0; play.sending = false;
     play.board = {};
     (st.my_guesses||[]).forEach(function(g){ play.board[g.answer_key] = g.character; });
     play.guessIdx = 0;
@@ -476,6 +522,14 @@ var lastTickSec = -1;
 function onTick(){
   if(view!=="room" || !roomState) return;
   var st = roomState;
+  if(st.phase==="results" && st.results_auto_ms){
+    var offset0 = (st.server_now_ms||Date.now()) - (st._fetchedAt||Date.now());
+    var leftR = Math.max(0, Math.ceil((st.results_auto_ms - (Date.now()+offset0))/1000));
+    var rc = $("#resultsCountdown");
+    if(rc) rc.textContent = ar(leftR);
+    if(leftR===0 && Date.now()-lastFetchAt >= 2000) fetchState();
+    return;
+  }
   if(st.phase!=="writing" && st.phase!=="guessing") return;
   var left = secondsLeft(st);
   var num = $("#timerNum"), fill = $("#timerFill");
@@ -486,45 +540,81 @@ function onTick(){
     fill.classList.toggle("urgent", left<=10);
   }
   if(left<=5 && left>0 && left!==lastTickSec){ lastTickSec = left; SFX.tick(); }
-  /* إرسال تلقائي عند انتهاء المؤقت حتى لا تضيع الإجابة/التخمينات */
-  if(left===0){
-    var key = st.match_no+"-"+st.round_no+"-"+st.phase;
-    if(autoSubmittedKey !== key){
-      autoSubmittedKey = key;
-      if(st.phase==="writing") autoSubmitAnswer();
-      else autoSubmitGuesses();
-    }
-    fetchState();
+  /* إرسال تلقائي عند انتهاء المؤقت، مع إعادة محاولة عند الفشل/الانشغال */
+  if(left===0 && play && !play.submitted && !play.sending &&
+     Date.now() >= autoRetryAt && autoAttempts < 6){
+    if(st.phase==="writing") autoSubmitAnswer();
+    else autoSubmitGuesses();
   }
+  if(left===0 && Date.now()-lastFetchAt >= 2000) fetchState();
 }
-function autoSubmitAnswer(){
-  if(!play || play.submitted || !play.draft.trim()) return;
+/* إعادة رسم منطقة اللعب فورًا بعد نجاح الإرسال، دون انتظار الاستطلاع */
+function markAnswerSent(text){
+  if(play){ play.submitted = true; play.sending = false; }
+  if(roomState){
+    roomState.my_answer = text;
+    var me = meOf(roomState); if(me) me.answered = true;
+  }
+  ui.error = ""; render();
+}
+function markGuessesSent(){
+  if(play){ play.submitted = true; play.sending = false; }
+  if(roomState){ var me = meOf(roomState); if(me) me.guessed = true; }
+  ui.error = ""; render();
+}
+function submitAnswerNow(isAuto){
+  if(!play || play.submitted || play.sending || !play.draft.trim())
+    return Promise.resolve(false);
   if(roomState && roomState.my_character &&
-     normAr(play.draft).indexOf(normAr(roomState.my_character.name)) >= 0) return;
-  play.submitted = true;
-  rpc("taq_submit_answer", Object.assign(authArgs(), {p_answer:play.draft.trim()}))
-    .then(fetchState).catch(function(){});
+     normAr(play.draft).indexOf(normAr(roomState.my_character.name)) >= 0){
+    if(!isAuto){ ui.error = "لا تذكر اسم شخصيتك بالإجابة، خلّهم يخمّنون!"; SFX.error(); render(); }
+    return Promise.resolve(false);
+  }
+  var text = play.draft.trim();
+  play.sending = true; /* لا نعلّم submitted قبل نجاح الخادم */
+  return rpc("taq_submit_answer", Object.assign(authArgs(), {p_answer:text}), 5000)
+    .then(function(){
+      autoAttempts = 0; SFX.submit(); markAnswerSent(text); fetchState();
+      return true;
+    }).catch(function(e){
+      play.sending = false;
+      if(isAuto){ autoAttempts++; autoRetryAt = Date.now() + 1500; }
+      else { ui.error = errText(e) + " — إجابتك محفوظة، اضغط أرسل مرة ثانية"; SFX.error(); render(); }
+      return false;
+    });
 }
-function autoSubmitGuesses(){
-  if(!play || play.submitted) return;
+function submitGuessesNow(isAuto){
+  if(!play || play.submitted || play.sending) return Promise.resolve(false);
   var guesses = Object.keys(play.board).map(function(k){
     return {answer_key:k, character:play.board[k]};
   });
-  if(!guesses.length) return;
-  play.submitted = true;
-  rpc("taq_submit_guesses", Object.assign(authArgs(), {p_guesses:guesses}))
-    .then(fetchState).catch(function(){});
+  if(!guesses.length) return Promise.resolve(false);
+  play.sending = true;
+  return rpc("taq_submit_guesses", Object.assign(authArgs(), {p_guesses:guesses}), 5000)
+    .then(function(){
+      autoAttempts = 0; SFX.submit(); markGuessesSent(); fetchState();
+      return true;
+    }).catch(function(e){
+      play.sending = false;
+      if(isAuto){ autoAttempts++; autoRetryAt = Date.now() + 1500; }
+      else { ui.error = errText(e) + " — تخميناتك محفوظة، اضغط آخر خيار مرة ثانية"; SFX.error(); render(); }
+      return false;
+    });
 }
-function roomAction(fn, args, sound){
-  if(busy) return Promise.resolve();
+function autoSubmitAnswer(){ submitAnswerNow(true); }
+function autoSubmitGuesses(){ submitGuessesNow(true); }
+function roomAction(fn, args, sound, onOk){
+  if(busy) return Promise.resolve(null);
   busy = true;
   return rpc(fn, Object.assign(authArgs(), args||{})).then(function(res){
     busy = false; ui.error = "";
     if(sound) sound();
+    if(onOk) onOk(res); /* تحديث فوري للواجهة من نتيجة العملية نفسها */
     fetchState();
     return res;
   }).catch(function(e){
     busy = false; ui.error = errText(e); SFX.error(); render();
+    return null;
   });
 }
 function timerHtml(st){
@@ -542,9 +632,11 @@ function playersHtml(st, showDone){
     var done = st.phase==="writing" ? p.answered : p.guessed;
     return '<div class="playerRow"><span aria-hidden="true">🎭</span>' +
       '<span class="grow">'+esc(p.name)+(p.id===st.me_id?' <span style="color:var(--dim)">(أنت)</span>':"")+"</span>" +
-      (showDone && done ? '<span class="doneTag">✓ تم</span>' : "") +
+      (p.waiting ? '<span class="waitTag">ينتظر الجولة الجاية</span>' :
+        (showDone && done ? '<span class="doneTag">✓ تم</span>' : "")) +
+      (p.online===false ? '<span class="waitTag">غائب</span>' : "") +
       (p.is_host ? '<span class="hostTag">المضيف</span>' : "") +
-      (isHost(st) && p.id!==st.me_id && (st.phase==="writing"||st.phase==="guessing") && !done
+      (isHost(st) && p.id!==st.me_id && !p.waiting && (st.phase==="writing"||st.phase==="guessing") && !done
         ? '<button type="button" class="miniBtn" data-skip="'+p.id+'">تخطي</button>' : "") +
       (isHost(st) && p.id!==st.me_id
         ? '<button type="button" class="miniBtn danger" data-remove="'+p.id+'">إزالة</button>' : "") +
@@ -554,7 +646,10 @@ function playersHtml(st, showDone){
 function leaderboardHtml(st, title){
   var gains = {};
   (st.round_points||[]).forEach(function(r){ gains[r.player_id] = r.points; });
-  var rows = (st.players||[]).slice().sort(function(a,b){ return b.score-a.score; });
+  var src = (st.results_players && st.results_players.length &&
+             (st.phase==="results"||st.phase==="finished"||st.phase==="ended"))
+    ? st.results_players : (st.players||[]);
+  var rows = src.slice().sort(function(a,b){ return b.score-a.score; });
   var top = rows.length ? rows[0].score : 0;
   return '<div class="card"><h3>'+esc(title)+"</h3>" + rows.map(function(p,i){
     return '<div class="scoreRow'+(p.score===top && top>0 ? " first":"")+'">' +
@@ -611,8 +706,17 @@ function roomHtml(st){
   }
 
   if(st.phase==="writing"){
+    if(st.me_waiting){
+      return head + timerHtml(st) +
+      '<div class="card center pop-in" style="padding:36px 20px">' +
+        '<div style="font-size:3.5rem">⏳</div>' +
+        '<p style="font-size:1.25rem;font-weight:900">رجعت بنص الجولة</p>' +
+        '<p class="muted">ما لك شخصية بهالجولة، فتنتظر الجولة الجاية وتلعب معهم من بدايتها.</p></div>' +
+      '<div id="playersBox">'+playersHtml(st,true)+"</div>" + err;
+    }
     var ch = st.my_character || {name:"🎭", emoji:"🎭", starters:[]};
-    var answered = st.players.filter(function(p){ return p.answered; }).length;
+    var eligibleW = st.players.filter(function(p){ return !p.waiting; }).length;
+    var answered = st.players.filter(function(p){ return p.answered && !p.waiting; }).length;
     return head + timerHtml(st) +
     '<div class="card curtain-open center">' +
       '<div class="charEmoji" aria-hidden="true">'+esc(ch.emoji)+"</div>" +
@@ -630,7 +734,7 @@ function roomHtml(st){
             ar(play?play.draft.length:0)+"</span>/١٤٠</div>" +
           '<button type="button" class="btn ghost" id="starterBtn">💡 عطني بداية جاهزة</button>') +
     "</div>" +
-    '<p class="muted" id="progressLine">كتب '+ar(answered)+" من "+ar(st.players.length)+" ✍️</p>" +
+    '<p class="muted" id="progressLine">كتب '+ar(answered)+" من "+ar(eligibleW)+" ✍️</p>" +
     '<div id="playersBox">'+playersHtml(st,true)+"</div>" + err +
     (!(me && me.answered)
       ? '<div class="stickyAction"><button type="button" class="btn" id="sendAnswer" '+(busy?"disabled":"")+">أرسل ✓</button></div>" : "") +
@@ -638,12 +742,21 @@ function roomHtml(st){
   }
 
   if(st.phase==="guessing"){
-    var guessed = st.players.filter(function(p){ return p.guessed; }).length;
+    var eligibleG = st.players.filter(function(p){ return !p.waiting; }).length;
+    var guessed = st.players.filter(function(p){ return p.guessed && !p.waiting; }).length;
+    if(st.me_waiting){
+      return head + timerHtml(st) +
+      '<div class="card center pop-in" style="padding:36px 20px">' +
+        '<div style="font-size:3.5rem">⏳</div>' +
+        '<p style="font-size:1.25rem;font-weight:900">تنتظر الجولة الجاية</p>' +
+        '<p class="muted">ما تشارك بتخمين هالجولة لأنك رجعت بنصها، وتلعب من الجولة الجاية.</p></div>' +
+      '<div id="playersBox">'+playersHtml(st,true)+"</div>" + err;
+    }
     var body;
     if(me && me.guessed){
       body = '<div class="card pop-in center" style="padding:36px 20px">' +
         '<div style="font-size:3.5rem">✅</div><p style="font-size:1.25rem;font-weight:900">خلّصت تخمينك!</p>' +
-        '<p class="muted">خمّن '+ar(guessed)+" من "+ar(st.players.length)+" — بانتظار الباقين…</p></div>";
+        '<p class="muted">خمّن '+ar(guessed)+" من "+ar(eligibleG)+" — بانتظار الباقين…</p></div>";
     } else {
       body = guessStepHtml(st);
     }
@@ -661,11 +774,13 @@ function roomHtml(st){
       (host
         ? '<button type="button" class="btn" id="advanceBtn" '+(busy?"disabled":"")+">" +
           (st.round_no>=st.total_rounds ? "🏆 النتيجة النهائية" : "الجولة اللي بعدها") + "</button>"
-        : '<p class="muted">بانتظار المضيف…</p>');
+        : '<p class="muted">بانتظار المضيف… وتنتقل تلقائيًا بعد <span id="resultsCountdown">٤٥</span> ثانية إذا غاب</p>');
   }
 
   if(st.phase==="finished"){
-    var rows = st.players.slice().sort(function(a,b){ return b.score-a.score; });
+    var rows = ((st.results_players && st.results_players.length)
+      ? st.results_players : st.players).slice()
+      .sort(function(a,b){ return b.score-a.score; });
     var top = rows.length ? rows[0].score : 0;
     var winners = rows.filter(function(p){ return p.score===top; });
     var title = winners.length>1 ? "تعادل بالصدارة! 🤝" : "بطل التقمّص هو";
@@ -724,9 +839,10 @@ function updateRoomDynamic(st){
   if(box) box.innerHTML = playersHtml(st,true);
   bindHostPlayerBtns(st);
   if(st.phase==="writing"){
-    var answered = st.players.filter(function(p){ return p.answered; }).length;
+    var answered = st.players.filter(function(p){ return p.answered && !p.waiting; }).length;
+    var eligible = st.players.filter(function(p){ return !p.waiting; }).length;
     var line = $("#progressLine");
-    if(line) line.textContent = "كتب "+ar(answered)+" من "+ar(st.players.length)+" ✍️";
+    if(line) line.textContent = "كتب "+ar(answered)+" من "+ar(eligible)+" ✍️";
     var me = meOf(st);
     if(me && me.answered && play && !play.submitted){ play.submitted = true; render(); }
   }
@@ -812,9 +928,7 @@ function bindRoom(st){
       if(st.my_character && normAr(play.draft).indexOf(normAr(st.my_character.name))>=0){
         ui.error = "لا تذكر اسم شخصيتك بالإجابة، خلّهم يخمّنون!"; SFX.error(); render(); return;
       }
-      play.submitted = true;
-      roomAction("taq_submit_answer", {p_answer:play.draft.trim()},
-        function(){ SFX.submit(); });
+      submitAnswerNow(false);
     });
   }
   if(st.phase==="guessing"){
@@ -826,12 +940,8 @@ function bindRoom(st){
         play.board[cur.key] = b.dataset.pick;
         SFX.pick();
         if(idx+1 >= answers.length){
-          play.submitted = true;
-          var guesses = Object.keys(play.board).map(function(k){
-            return {answer_key:k, character:play.board[k]};
-          });
-          roomAction("taq_submit_guesses", {p_guesses:guesses},
-            function(){ SFX.submit(); });
+          render(); /* يظهر آخر اختيار فورًا قبل تأكيد الخادم */
+          submitGuessesNow(false);
         } else {
           play.guessIdx = idx+1;
           render();
@@ -843,7 +953,19 @@ function bindRoom(st){
       var answers = st.answers || [];
       var cur = answers[Math.min(play.guessIdx, answers.length-1)];
       roomAction("taq_use_lifeline", {p_answer_key:cur.key},
-        function(){ SFX.lifeline(); });
+        function(){ SFX.lifeline(); },
+        function(res){
+          if(res && res.removed){
+            play.removed[res.answer_key || cur.key] = res.removed;
+            if(roomState){
+              roomState.lifeline_used = true;
+              (roomState.answers||[]).forEach(function(a){
+                if(a.key === (res.answer_key || cur.key)) a.removed = res.removed;
+              });
+            }
+            render(); /* الخيار المحذوف ينشطب فورًا */
+          }
+        });
     });
     var back = $("#guessBack");
     if(back) back.addEventListener("click", function(){

@@ -82,6 +82,15 @@ create table if not exists public.taq_guesses (
 );
 
 -- خيارات التخمين المحفوظة لكل مخمّن وإجابة: تولّد مرة واحدة خادميًا بترتيب عشوائي
+-- حضور المضيف/اللاعبين، تقدّم تلقائي من النتائج، ولقطة نقاط ثابتة للجولة
+alter table public.taq_players
+  add column if not exists last_seen_at timestamptz not null default now();
+alter table public.taq_rooms
+  add column if not exists results_since timestamptz,
+  add column if not exists reveal_snapshot jsonb,
+  add column if not exists round_points_snapshot jsonb,
+  add column if not exists results_players_snapshot jsonb;
+
 create table if not exists public.taq_guess_options (
   room_code text not null references public.taq_rooms(code) on delete cascade,
   match_no int not null,
@@ -277,6 +286,9 @@ begin
   if not found or pl.token <> coalesce(p_token,'') or not pl.active then
     raise exception 'جلستك بالغرفة انتهت، ادخل من جديد';
   end if;
+  -- نبضة حضور: الاستطلاع الدوري يحدّث آخر نشاط (بحد أقصى مرة كل ٥ ثوانٍ)
+  update public.taq_players set last_seen_at = now()
+   where id = pl.id and last_seen_at < now() - interval '5 seconds';
   return pl;
 end $$;
 
@@ -285,29 +297,38 @@ language sql security definer set search_path = public as $$
   select * from public.taq_rooms where code = upper(trim(p_code));
 $$;
 
--- نقل المضيف لأقدم لاعب نشط إذا غاب المضيف الحالي
+-- نقل المضيف إذا خرج أو غاب دون خروج (لا نبضة منذ ٢٥ ثانية)
+-- لأقدم لاعب نشط حاضر فعلًا (نبضة خلال ١٥ ثانية)
 create or replace function public.taq__ensure_host(p_code text) returns void
 language plpgsql security definer set search_path = public as $$
-declare r public.taq_rooms; nxt uuid;
+declare r public.taq_rooms; nxt uuid; host_ok boolean;
 begin
   select * into r from public.taq_rooms where code = p_code;
-  if r.host_id is not null and exists (
-    select 1 from public.taq_players where id = r.host_id and room_code = p_code and active
-  ) then return; end if;
+  select exists (
+    select 1 from public.taq_players
+     where id = r.host_id and room_code = p_code and active
+       and last_seen_at >= now() - interval '25 seconds'
+  ) into host_ok;
+  if host_ok then return; end if;
   select id into nxt from public.taq_players
-   where room_code = p_code and active order by created_at, id limit 1;
+   where room_code = p_code and active
+     and last_seen_at >= now() - interval '15 seconds'
+   order by created_at, id limit 1;
+  if nxt is null or nxt = r.host_id then return; end if;
   update public.taq_players set is_host = (id = nxt) where room_code = p_code;
   update public.taq_rooms set host_id = nxt, updated_at = now() where code = p_code;
 end $$;
 
--- إنهاء التخمين وحساب النقاط مرة واحدة فقط (الانتقال guessing/results ← results)
+-- إنهاء التخمين وحساب النقاط مرة واحدة فقط، مع لقطة ثابتة للكشف والنقاط
+-- حتى لا يغيّر خروج لاحق بالنتيجة عرضَ نقاط الجولة المحسوبة.
+-- المؤهلون = نشطون ولهم إسناد شخصية بهالجولة (العائد بنص الجولة لا يشارك).
 create or replace function public.taq__finish_guessing(p_code text) returns void
 language plpgsql security definer set search_path = public as $$
 declare r public.taq_rooms;
 begin
   select * into r from public.taq_rooms where code = p_code;
   if r.phase not in ('writing','guessing') then return; end if;
-  -- نقاط المخمّن: +١ لكل تخمين صحيح (لا يحسب تخمين النفس، ولا تخمينات المنسحبين)
+  -- نقاط المخمّن: +١ لكل تخمين صحيح (لا تخمين النفس، ولا من لا إسناد له)
   update public.taq_players p set score = p.score + coalesce((
     select count(*) from public.taq_guesses g
       join public.taq_assignments a
@@ -317,24 +338,124 @@ begin
        and g.guesser_id = p.id and a.player_id <> p.id
        and g.guessed_character = a.character
   ),0)
-  where p.room_code = p_code and p.active;
+  where p.room_code = p_code and p.active
+    and exists (select 1 from public.taq_assignments x
+                 where x.room_code = p_code and x.match_no = r.match_no
+                   and x.round_no = r.round_no and x.player_id = p.id);
   -- مكافأة صاحب الإجابة: +٢ إذا عرفها نصف المؤهلين على الأقل
   update public.taq_players p set score = p.score + 2 * coalesce((
     select count(*) from public.taq_assignments a
      where a.room_code = p_code and a.match_no = r.match_no and a.round_no = r.round_no
        and a.player_id = p.id and a.answer is not null
        and (select count(*) from public.taq_players q
+             join public.taq_assignments qa
+               on qa.room_code = q.room_code and qa.match_no = r.match_no
+              and qa.round_no = r.round_no and qa.player_id = q.id
              where q.room_code = p_code and q.active and q.id <> p.id) > 0
        and 2 * (select count(*) from public.taq_guesses g
                  join public.taq_players q on q.id = g.guesser_id and q.active
+                 join public.taq_assignments qa
+                   on qa.room_code = q.room_code and qa.match_no = r.match_no
+                  and qa.round_no = r.round_no and qa.player_id = q.id
                 where g.room_code = p_code and g.match_no = r.match_no
                   and g.round_no = r.round_no and g.answer_key = a.answer_key
                   and g.guessed_character = a.character)
            >= (select count(*) from public.taq_players q
+                join public.taq_assignments qa
+                  on qa.room_code = q.room_code and qa.match_no = r.match_no
+                 and qa.round_no = r.round_no and qa.player_id = q.id
                 where q.room_code = p_code and q.active and q.id <> p.id)
   ),0)
   where p.room_code = p_code and p.active;
-  update public.taq_rooms set phase = 'results', deadline = null, updated_at = now()
+  -- لقطة الكشف ونقاط الجولة والترتيب كما حُسبت الآن
+  update public.taq_rooms set phase = 'results', deadline = null,
+    results_since = now(), updated_at = now(),
+    reveal_snapshot = coalesce((
+      select jsonb_agg(jsonb_build_object(
+        'key', x.answer_key, 'text', x.answer,
+        'author_name', (select name from public.taq_players where id = x.player_id),
+        'character', x.character,
+        'emoji', (select emoji from public.taq_characters where name = x.character),
+        'correct_guessers', coalesce((select jsonb_agg(p2.name order by p2.created_at)
+          from public.taq_guesses g
+          join public.taq_players p2 on p2.id = g.guesser_id and p2.active
+          join public.taq_assignments qa
+            on qa.room_code = p2.room_code and qa.match_no = r.match_no
+           and qa.round_no = r.round_no and qa.player_id = p2.id
+          where g.room_code = p_code and g.match_no = r.match_no
+            and g.round_no = r.round_no and g.answer_key = x.answer_key
+            and g.guessed_character = x.character), '[]'::jsonb),
+        'total_guessers', (select count(*) from public.taq_players q
+          join public.taq_assignments qa
+            on qa.room_code = q.room_code and qa.match_no = r.match_no
+           and qa.round_no = r.round_no and qa.player_id = q.id
+          where q.room_code = p_code and q.active and q.id <> x.player_id),
+        'author_bonus', (select count(*) from public.taq_players q
+          join public.taq_assignments qa
+            on qa.room_code = q.room_code and qa.match_no = r.match_no
+           and qa.round_no = r.round_no and qa.player_id = q.id
+          where q.room_code = p_code and q.active and q.id <> x.player_id) > 0
+          and 2 * (select count(*) from public.taq_guesses g
+                    join public.taq_players q on q.id = g.guesser_id and q.active
+                    join public.taq_assignments qa
+                      on qa.room_code = q.room_code and qa.match_no = r.match_no
+                     and qa.round_no = r.round_no and qa.player_id = q.id
+                   where g.room_code = p_code and g.match_no = r.match_no
+                     and g.round_no = r.round_no and g.answer_key = x.answer_key
+                     and g.guessed_character = x.character)
+              >= (select count(*) from public.taq_players q
+                   join public.taq_assignments qa
+                     on qa.room_code = q.room_code and qa.match_no = r.match_no
+                    and qa.round_no = r.round_no and qa.player_id = q.id
+                   where q.room_code = p_code and q.active and q.id <> x.player_id)
+      ) order by x.sort_key)
+      from public.taq_assignments x
+      where x.room_code = p_code and x.match_no = r.match_no and x.round_no = r.round_no
+        and x.answer is not null), '[]'::jsonb),
+    round_points_snapshot = coalesce((
+      select jsonb_agg(jsonb_build_object('player_id', p.id, 'name', p.name,
+        'points',
+        (select count(*) from public.taq_guesses g
+           join public.taq_assignments x
+             on x.room_code = g.room_code and x.match_no = g.match_no
+            and x.round_no = g.round_no and x.answer_key = g.answer_key
+          where g.room_code = p_code and g.match_no = r.match_no and g.round_no = r.round_no
+            and g.guesser_id = p.id and x.player_id <> p.id
+            and g.guessed_character = x.character)
+        + case when exists (
+            select 1 from public.taq_assignments x
+             where x.room_code = p_code and x.match_no = r.match_no
+               and x.round_no = r.round_no and x.player_id = p.id and x.answer is not null
+               and (select count(*) from public.taq_players q
+                     join public.taq_assignments qa
+                       on qa.room_code = q.room_code and qa.match_no = r.match_no
+                      and qa.round_no = r.round_no and qa.player_id = q.id
+                     where q.room_code = p_code and q.active and q.id <> p.id) > 0
+               and 2 * (select count(*) from public.taq_guesses g
+                         join public.taq_players q on q.id = g.guesser_id and q.active
+                         join public.taq_assignments qa
+                           on qa.room_code = q.room_code and qa.match_no = r.match_no
+                          and qa.round_no = r.round_no and qa.player_id = q.id
+                        where g.room_code = p_code and g.match_no = r.match_no
+                          and g.round_no = r.round_no and g.answer_key = x.answer_key
+                          and g.guessed_character = x.character)
+                   >= (select count(*) from public.taq_players q
+                        join public.taq_assignments qa
+                          on qa.room_code = q.room_code and qa.match_no = r.match_no
+                         and qa.round_no = r.round_no and qa.player_id = q.id
+                        where q.room_code = p_code and q.active and q.id <> p.id))
+          then 2 else 0 end
+      ) order by p.created_at, p.id)
+      from public.taq_players p
+      where p.room_code = p_code and p.active
+        and exists (select 1 from public.taq_assignments x
+                     where x.room_code = p_code and x.match_no = r.match_no
+                       and x.round_no = r.round_no and x.player_id = p.id)),
+      '[]'::jsonb),
+    results_players_snapshot = coalesce((
+      select jsonb_agg(jsonb_build_object(
+        'id', p.id, 'name', p.name, 'score', p.score) order by p.created_at, p.id)
+      from public.taq_players p where p.room_code = p_code and p.active), '[]'::jsonb)
    where code = p_code;
 end $$;
 
@@ -349,7 +470,8 @@ begin
       join public.taq_players p on p.id = a.player_id and p.active
      where a.room_code = p_code and a.match_no = r.match_no and a.round_no = r.round_no
        and a.answer is null and not a.skipped;
-    if p_force or pending = 0 or (r.deadline is not null and now() >= r.deadline) then
+    -- مهلة سماح ٨ ثوانٍ بعد المؤقت لوصول الإرسال التلقائي وإعادة المحاولة
+    if p_force or pending = 0 or (r.deadline is not null and now() >= r.deadline + interval '8 seconds') then
       select count(*) into answered from public.taq_assignments
        where room_code = p_code and match_no = r.match_no and round_no = r.round_no
          and answer is not null;
@@ -366,8 +488,19 @@ begin
       join public.taq_players p on p.id = a.player_id and p.active
      where a.room_code = p_code and a.match_no = r.match_no and a.round_no = r.round_no
        and not a.guess_done;
-    if p_force or pending = 0 or (r.deadline is not null and now() >= r.deadline) then
+    if p_force or pending = 0 or (r.deadline is not null and now() >= r.deadline + interval '8 seconds') then
       perform public.taq__finish_guessing(p_code);
+    end if;
+  elsif r.phase = 'results' then
+    -- غياب المضيف لا يعلّق النتائج: تقدّم تلقائي بعد ٤٥ ثانية
+    if p_force or (r.results_since is not null
+                   and now() >= r.results_since + interval '45 seconds') then
+      if r.round_no >= r.total_rounds then
+        update public.taq_rooms set phase = 'finished', deadline = null, updated_at = now()
+         where code = p_code;
+      else
+        perform public.taq__setup_round(p_code, r.round_no + 1);
+      end if;
     end if;
   end if;
 end $$;
@@ -420,6 +553,8 @@ begin
      where id = pl.id;
   end loop;
   update public.taq_rooms set phase = 'writing', round_no = p_round,
+    results_since = null, reveal_snapshot = null,
+    round_points_snapshot = null, results_players_snapshot = null,
     question = q.question, question_id = q.id,
     used_questions = used_questions || to_jsonb(q.id),
     deadline = now() + interval '120 seconds', updated_at = now()
@@ -432,11 +567,13 @@ language plpgsql security definer set search_path = public as $$
 declare r public.taq_rooms; actives int;
 begin
   select * into r from public.taq_rooms where code = p_code;
-  update public.taq_players set active = false, is_host = false where id = p_player_id;
+  update public.taq_players set active = false, is_host = false,
+    last_seen_at = now() - interval '1 hour' where id = p_player_id;
   if r.phase = 'writing' then
-    update public.taq_assignments set skipped = true, answer = null
+    -- إجابة الكاتب المرسلة تبقى وتُخمّن؛ التخطي لمن لم يرسل بس
+    update public.taq_assignments set skipped = true
      where room_code = p_code and match_no = r.match_no and round_no = r.round_no
-       and player_id = p_player_id;
+       and player_id = p_player_id and answer is null;
   end if;
   if r.phase = 'guessing' then
     update public.taq_assignments set guess_done = true
@@ -495,7 +632,14 @@ begin
   select * into pl from public.taq_players
    where room_code = r.code and join_key = p_join_key;
   if found then
-    update public.taq_players set active = true, token = p_token where id = pl.id;
+    if not pl.active then
+      -- إعادة الدخول تحترم حد ٨ مثل الدخول الجديد
+      select count(*) into actives from public.taq_players
+       where room_code = r.code and active;
+      if actives >= 8 then raise exception 'الغرفة مليانة، الحد الأقصى ٨ لاعبين'; end if;
+    end if;
+    update public.taq_players set active = true, token = p_token, last_seen_at = now()
+     where id = pl.id;
     perform public.taq__ensure_host(r.code);
     return jsonb_build_object('code', r.code, 'player_id', pl.id, 'rejoined', true);
   end if;
@@ -557,6 +701,9 @@ begin
   pl := public.taq__auth(p_code, p_player_id, p_token);
   r := public.taq__room(p_code);
   if r.phase <> 'writing' then raise exception 'انتهى وقت الكتابة'; end if;
+  if r.deadline is not null and now() > r.deadline + interval '8 seconds' then
+    raise exception 'انتهى وقت الكتابة';
+  end if;
   select * into a from public.taq_assignments
    where room_code = r.code and match_no = r.match_no and round_no = r.round_no
      and player_id = pl.id;
@@ -582,6 +729,14 @@ begin
   pl := public.taq__auth(p_code, p_player_id, p_token);
   r := public.taq__room(p_code);
   if r.phase <> 'guessing' then raise exception 'انتهى وقت التخمين'; end if;
+  if r.deadline is not null and now() > r.deadline + interval '8 seconds' then
+    raise exception 'انتهى وقت التخمين';
+  end if;
+  if not exists (select 1 from public.taq_assignments
+                  where room_code = r.code and match_no = r.match_no
+                    and round_no = r.round_no and player_id = pl.id) then
+    raise exception 'تنتظر الجولة الجاية، ما تشارك بتخمين هالجولة';
+  end if;
   if pl.lifeline_match = r.match_no and pl.lifeline_round = r.round_no then
     -- استُخدمت أصلًا هالجولة: أعد نفس المحذوف دون تجديد
     return jsonb_build_object('removed', pl.lifeline_removed,
@@ -611,6 +766,14 @@ begin
   pl := public.taq__auth(p_code, p_player_id, p_token);
   r := public.taq__room(p_code);
   if r.phase <> 'guessing' then raise exception 'انتهى وقت التخمين'; end if;
+  if r.deadline is not null and now() > r.deadline + interval '8 seconds' then
+    raise exception 'انتهى وقت التخمين';
+  end if;
+  if not exists (select 1 from public.taq_assignments
+                  where room_code = r.code and match_no = r.match_no
+                    and round_no = r.round_no and player_id = pl.id) then
+    raise exception 'تنتظر الجولة الجاية، ما تشارك بتخمين هالجولة';
+  end if;
   -- إرسال جزئي مقبول (إرسال تلقائي عند انتهاء المؤقت يحفظ ما اختير)
   for g in select * from jsonb_array_elements(coalesce(p_guesses,'[]'::jsonb)) loop
     select * into a from public.taq_assignments
@@ -646,12 +809,7 @@ begin
   if r.phase in ('writing','guessing') then
     perform public.taq__maybe_advance(r.code, true);
   elsif r.phase = 'results' then
-    if r.round_no >= r.total_rounds then
-      update public.taq_rooms set phase = 'finished', deadline = null, updated_at = now()
-       where code = r.code;
-    else
-      perform public.taq__setup_round(r.code, r.round_no + 1);
-    end if;
+    perform public.taq__maybe_advance(r.code, true);
   end if;
   return jsonb_build_object('ok', true);
 end $$;
@@ -676,6 +834,8 @@ begin
     lifeline_answer_key = null, lifeline_removed = null
    where room_code = r.code;
   update public.taq_rooms set phase = 'lobby', round_no = 0,
+    results_since = null, reveal_snapshot = null,
+    round_points_snapshot = null, results_players_snapshot = null,
     match_no = match_no + 1, question = null, question_id = null,
     deadline = null, updated_at = now()
    where code = r.code;
@@ -743,7 +903,8 @@ begin
      and player_id = pl.id;
 
   -- توليد خيارات التخمين مرة واحدة لكل إجابة ومخمّن، بترتيب عشوائي خادمي
-  if r.phase = 'guessing' then
+  -- العائد بنص الجولة بلا إسناد: لا خيارات ولا تخمين هالجولة
+  if r.phase = 'guessing' and mine.player_id is not null then
     for a in
       select * from public.taq_assignments
        where room_code = r.code and match_no = r.match_no and round_no = r.round_no
@@ -789,8 +950,19 @@ begin
                         else floor(extract(epoch from r.deadline) * 1000)::bigint end,
     'server_now_ms', floor(extract(epoch from now()) * 1000)::bigint,
     'host_id', r.host_id, 'me_id', pl.id,
+    'me_waiting', r.phase in ('writing','guessing','results') and mine.player_id is null,
+    'results_auto_ms', case when r.phase = 'results' and r.results_since is not null
+      then floor(extract(epoch from (r.results_since + interval '45 seconds')) * 1000)::bigint
+      else null end,
+    'results_players', case when r.phase in ('results','finished','ended')
+      then coalesce(r.results_players_snapshot, '[]'::jsonb) else '[]'::jsonb end,
     'players', coalesce((select jsonb_agg(jsonb_build_object(
         'id', p.id, 'name', p.name, 'score', p.score, 'is_host', p.id = r.host_id,
+        'online', p.last_seen_at >= now() - interval '15 seconds',
+        'waiting', r.phase in ('writing','guessing','results') and not exists (
+          select 1 from public.taq_assignments x
+           where x.room_code = r.code and x.match_no = r.match_no
+             and x.round_no = r.round_no and x.player_id = p.id),
         'answered', exists (select 1 from public.taq_assignments x
                              where x.room_code = r.code and x.match_no = r.match_no
                                and x.round_no = r.round_no and x.player_id = p.id
@@ -806,7 +978,7 @@ begin
               from public.taq_characters c where c.name = mine.character)
       else null end,
     'my_answer', mine.answer,
-    'answers', case when r.phase = 'guessing' then coalesce((
+    'answers', case when r.phase = 'guessing' and mine.player_id is not null then coalesce((
       select jsonb_agg(jsonb_build_object(
         'key', x.answer_key, 'text', x.answer, 'options', o.options,
         'removed', case when pl.lifeline_match = r.match_no
@@ -829,7 +1001,8 @@ begin
         and guesser_id = pl.id), '[]'::jsonb),
     'lifeline_used', coalesce(pl.lifeline_match = r.match_no
                               and pl.lifeline_round = r.round_no, false),
-    'reveal', case when r.phase in ('results','finished','ended') then coalesce((
+    'reveal', case when r.phase in ('results','finished','ended')
+      then coalesce(r.reveal_snapshot, coalesce((
       select jsonb_agg(jsonb_build_object(
         'key', x.answer_key, 'text', x.answer,
         'author_name', (select name from public.taq_players where id = x.player_id),
@@ -854,9 +1027,10 @@ begin
       ) order by x.sort_key)
       from public.taq_assignments x
       where x.room_code = r.code and x.match_no = r.match_no and x.round_no = r.round_no
-        and x.answer is not null), '[]'::jsonb)
+        and x.answer is not null), '[]'::jsonb))
       else '[]'::jsonb end,
-    'round_points', case when r.phase in ('results','finished') then coalesce((
+    'round_points', case when r.phase in ('results','finished','ended')
+      then coalesce(r.round_points_snapshot, coalesce((
       select jsonb_agg(jsonb_build_object('player_id', p.id, 'points',
         (select count(*) from public.taq_guesses g
            join public.taq_assignments x
@@ -880,7 +1054,7 @@ begin
                         where q.room_code = r.code and q.active and q.id <> p.id))
           then 2 else 0 end
       ) order by p.created_at, p.id)
-      from public.taq_players p where p.room_code = r.code and p.active), '[]'::jsonb)
+      from public.taq_players p where p.room_code = r.code and p.active), '[]'::jsonb))
       else '[]'::jsonb end
   );
 end $$;
